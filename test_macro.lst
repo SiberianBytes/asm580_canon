@@ -1,0 +1,19 @@
+Assembler Listing
+=================
+
+0000: C3 03 00  ;         JMP start
+0003: C5  ;         PUSH B
+0004: D5  ;         PUSH D
+0005: 3E 0A  ;         MVI A, 10
+0007: 3D  ; @@_WAIT_2_again:  DCR A
+000B: 00  ; @@_LABELX_3_L:      NOP
+0008: C2 07 00  ;         JNZ @@_WAIT_2_again
+000C: 00  ; @@_LABELX_4_L:      NOP
+000D: 76  ;         HLT
+
+Symbol Table:
+=============
+000B  @@_LABELX_3_L
+000C  @@_LABELX_4_L
+0007  @@_WAIT_2_again
+0003  start

@@ -1,0 +1,3 @@
+; MAP: symbols and addresses
+002A  LABEL (EQU)
+0064  VAL (EQU)

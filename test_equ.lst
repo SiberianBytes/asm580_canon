@@ -1,0 +1,10 @@
+Assembler Listing
+=================
+
+0000: 01 64 00  ;         LXI B, VAL
+0003: 3E 64  ;         MVI A, VAL
+0005: 21 2A 00  ;         LXI H, LABEL
+0008: 76  ;         HLT
+
+Symbol Table:
+=============

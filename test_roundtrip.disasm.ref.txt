@@ -1,0 +1,9 @@
+; Mnemonics expected in disasm of test_roundtrip.out.bin (ORG 0)
+JMP
+NOP
+MVI
+OUT
+IN
+CALL
+HLT
+RET

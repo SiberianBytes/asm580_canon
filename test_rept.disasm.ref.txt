@@ -1,0 +1,9 @@
+; Canonical mnemonics for test_rept.out.bin (ORG 0, 9 bytes)
+; Ki-AD / DS-AD reference; smoke test checks presence and counts.
+JMP
+NOP
+NOP
+NOP
+NOP
+DB
+HLT

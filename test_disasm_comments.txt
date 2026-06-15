@@ -1,0 +1,3 @@
+; User comments for disasm_comments_smoke (test_disasm_loop.out.bin, ORG=0)
+0 : counter increment
+4 : stop here

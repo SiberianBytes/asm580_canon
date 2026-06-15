@@ -53,6 +53,7 @@ public:
         lastEmittedLine_ = 0;
         includeDepth_ = 0;
         macros.clear();
+        pragmaOnceIncluded_.clear();
         ifStack = stack<IfState>();
 
         ifstream in(inputFile);
@@ -147,6 +148,7 @@ private:
     int lastEmittedLine_;
     vector<string> includePaths_;
     int includeDepth_;
+    set<string> pragmaOnceIncluded_;
 
     // Проверка, является ли строка директивой препроцессора
     bool isDirective(const string& line) {
@@ -212,8 +214,23 @@ private:
         if (tokens.empty()) return true;
 
         string directive = tokens[0];
-        if (directive[0] == '#') directive = directive.substr(1);
+        if (directive == "#" && tokens.size() >= 2)
+            directive = tokens[1];
+        else if (!directive.empty() && directive[0] == '#')
+            directive = directive.substr(1);
 
+        if (directive == "pragma") {
+            string what = (tokens[0] == "#" && tokens.size() >= 3) ? tokens[2]
+                        : (tokens.size() >= 2) ? tokens[1] : "";
+            string low = what;
+            for (char& c : low) c = (char)tolower((unsigned char)c);
+            if (low == "once") {
+                pragmaOnceIncluded_.insert(currentFilename);
+                return true;
+            }
+            error = currentFilename + ":" + to_string(currentLineNum) + ": unknown #pragma " + what;
+            return false;
+        }
         if (directive == "include") {
             if (tokens.size() < 2) {
                 error = currentFilename + ":" + to_string(currentLineNum) + ": #include requires a filename";
@@ -226,6 +243,8 @@ private:
                 error = currentFilename + ":" + to_string(currentLineNum) + ": " + error;
                 return false;
             }
+            if (pragmaOnceIncluded_.count(resolved))
+                return true;
             ifstream inc(resolved);
             if (!inc) {
                 error = currentFilename + ":" + to_string(currentLineNum) + ": Cannot open: " + resolved;
@@ -780,6 +799,13 @@ struct Label {
     int definitionLine;    // для предупреждения "unused label"
 };
 
+struct AtLabelPos {
+    string file;
+    int line;
+    string section;
+    unsigned int offset;
+};
+
 // Ассемблерный макрос (MACRO/ENDM)
 struct AsmMacro {
     vector<string> params;
@@ -792,6 +818,7 @@ private:
     map<string, Label> symbolTable;
     map<string, unsigned int> equTable;
     map<string, AsmMacro> asmMacros_;
+    map<string, vector<pair<string, int>>> structDefs_;
     int macroInvocationCounter_;
     vector<pair<unsigned int, vector<unsigned char>>> codeSegments;
     string currentSection_;
@@ -818,6 +845,15 @@ private:
     string cpuMode_;
     struct RelocEntry { string section; unsigned int offset; int length; string symbol; };
     vector<RelocEntry> relocations_;
+    vector<AtLabelPos> atF_list_;
+    int procEndpBalance_;
+    int ldirPseudoCounter_;
+
+    int globalAddressFor(const string& section, unsigned int offset) const {
+        if (pass == 2 && sectionStart_.count(section))
+            return (int)(sectionStart_.at(section) + offset);
+        return (int)offset;
+    }
 
     string srcLocMsg(int lineNum, const string& msg) const {
         return currentSourceFile_ + ":" + to_string(lineNum) + ": " + msg;
@@ -1036,6 +1072,7 @@ private:
             if (clean.empty()) { result.push_back(bodyLine); continue; }
             vector<string> tok = tokenize(clean);
             if (!tok.empty() && toUpper(tok[0]) == "LOCAL") continue; // не выводим строку LOCAL
+            if (!tok.empty() && toUpper(tok[0]) == "EXITM") break;
             string line = bodyLine;
             for (const auto& p : paramSubst)
                 line = replaceWord(line, p.first, p.second);
@@ -1054,6 +1091,72 @@ private:
         return result;
     }
 
+    vector<string> readUntilEndm(ifstream& in, string& line, int& lineNum) {
+        vector<string> body;
+        while (getline(in, line)) {
+            lineNum++;
+            if (isEndmLine(line)) break;
+            body.push_back(line);
+        }
+        return body;
+    }
+
+    static void prependExpanded(deque<string>& q, const vector<string>& lines) {
+        for (auto it = lines.rbegin(); it != lines.rend(); ++it)
+            q.push_front(*it);
+    }
+
+    string substituteParam(const string& line, const string& param, const string& value) const {
+        string out = replaceWord(line, param, value);
+        return replaceWord(out, toUpper(param), value);
+    }
+
+    void expandIrp(const vector<string>& tokens, size_t idx, ifstream& in, string& line, int& lineNum,
+                   deque<string>& q, int srcLine) {
+        if (idx + 2 >= tokens.size())
+            throw runtime_error(srcLocMsg(srcLine, "IRP requires parameter and arguments"));
+        string param = tokens[idx + 1];
+        vector<string> args;
+        for (size_t i = idx + 2; i < tokens.size(); i++)
+            if (tokens[i] != ",") args.push_back(tokens[i]);
+        if (args.empty())
+            throw runtime_error(srcLocMsg(srcLine, "IRP requires at least one argument"));
+        vector<string> body = readUntilEndm(in, line, lineNum);
+        vector<string> expanded;
+        for (const string& arg : args)
+            for (const string& bline : body)
+                expanded.push_back(substituteParam(bline, param, arg));
+        prependExpanded(q, expanded);
+    }
+
+    void expandIrpc(const vector<string>& tokens, size_t idx, ifstream& in, string& line, int& lineNum,
+                    deque<string>& q, int srcLine) {
+        if (idx + 2 >= tokens.size())
+            throw runtime_error(srcLocMsg(srcLine, "IRPC requires parameter and string"));
+        string param = tokens[idx + 1];
+        string str;
+        for (size_t i = idx + 2; i < tokens.size(); i++) {
+            if (tokens[i] == ",") continue;
+            const string& t = tokens[i];
+            if (t.size() >= 2 && (t[0] == '"' || t[0] == '\'') && t.back() == t[0])
+                for (size_t j = 1; j + 1 < t.size(); j++) str += t[j];
+            else
+                str += t;
+        }
+        vector<string> body = readUntilEndm(in, line, lineNum);
+        vector<string> expanded;
+        for (char c : str) {
+            string arg = string("'") + c + "'";
+            for (const string& bline : body)
+                expanded.push_back(substituteParam(bline, param, arg));
+        }
+        prependExpanded(q, expanded);
+    }
+
+    static void stripTrailingCr(string& s) {
+        while (!s.empty() && s.back() == '\r') s.pop_back();
+    }
+
     // Проверка, является ли строка целиком ENDM (после очистки)
     static bool isEndmLine(const string& line) {
         string clean = line;
@@ -1063,6 +1166,7 @@ private:
         if (start == string::npos) return false;
         size_t end = clean.find_first_of(" \t", start);
         string first = (end == string::npos) ? clean.substr(start) : clean.substr(start, end - start);
+        stripTrailingCr(first);
         for (char& ch : first) ch = (char)toupper((unsigned char)ch);
         return first == "ENDM";
     }
@@ -1075,6 +1179,7 @@ private:
         if (start == string::npos) return false;
         size_t end = clean.find_first_of(" \t", start);
         string first = (end == string::npos) ? clean.substr(start) : clean.substr(start, end - start);
+        stripTrailingCr(first);
         for (char& ch : first) ch = (char)toupper((unsigned char)ch);
         return first == "ENDR" || first == "ENDM";
     }
@@ -1086,6 +1191,77 @@ private:
         if (idxFirstToken >= tok.size()) return false;
         string first = toUpper(tok[idxFirstToken]);
         return first == "REPT" || first == "REPEAT" || first == "DUP";
+    }
+
+    static bool isEndsLine(const string& line) {
+        string clean = line;
+        size_t c = clean.find(';');
+        if (c != string::npos) clean = clean.substr(0, c);
+        size_t start = clean.find_first_not_of(" \t\r\n");
+        if (start == string::npos) return false;
+        size_t end = clean.find_first_of(" \t\r\n", start);
+        string first = (end == string::npos) ? clean.substr(start) : clean.substr(start, end - start);
+        if (first.size() != 4) return false;
+        for (char& ch : first) ch = (char)toupper((unsigned char)ch);
+        return first == "ENDS";
+    }
+
+    int getStructSize(const string& name) const {
+        string uname = toUpper(name);
+        auto it = structDefs_.find(uname);
+        if (it == structDefs_.end()) return 0;
+        int total = 0;
+        for (const auto& p : it->second) total += p.second;
+        return total;
+    }
+
+    int getStructFieldOffset(const string& structName, const string& fieldName) const {
+        auto it = structDefs_.find(toUpper(structName));
+        if (it == structDefs_.end()) return -1;
+        string fname = fieldName;
+        int offset = 0;
+        for (const auto& p : it->second) {
+            if (toUpper(p.first) == toUpper(fname)) return offset;
+            offset += p.second;
+        }
+        return -1;
+    }
+
+    bool collectStructDefs(const string& path) {
+        ifstream in(path.c_str());
+        if (!in) return false;
+        string line;
+        while (getline(in, line)) {
+            if (line.size() >= 6 && line.compare(0, 6, "#line ") == 0) continue;
+            string clean = cleanLine(line);
+            vector<string> tokens = tokenize(clean);
+            if (tokens.empty()) continue;
+            size_t idx = 0;
+            if (tokens[idx].back() == ':') idx++;
+            if (idx >= tokens.size()) continue;
+            if (toUpper(tokens[idx]) != "STRUCT" || idx + 1 >= tokens.size()) continue;
+            string structName = toUpper(tokens[idx + 1]);
+            vector<pair<string, int>> fields;
+            while (getline(in, line)) {
+                if (line.size() >= 6 && line.compare(0, 6, "#line ") == 0) continue;
+                if (isEndsLine(line)) break;
+                string fline = cleanLine(line);
+                vector<string> ft = tokenize(fline);
+                if (ft.empty()) continue;
+                string fname = ft[0];
+                int fsize = 1;
+                if (ft.size() >= 2) {
+                    string s2 = toUpper(ft[1]);
+                    if (s2 == "WORD") fsize = 2;
+                    else if (s2 == "BYTE") fsize = 1;
+                    else if (isNumber(ft[1])) fsize = parseNumber(ft[1]);
+                    if (fsize < 1) fsize = 1;
+                }
+                fields.push_back({fname, fsize});
+            }
+            structDefs_[structName] = fields;
+        }
+        return true;
     }
 
     // Проверка, является ли строка целиком MACRO (первый токен)
@@ -1217,6 +1393,33 @@ private:
     }
 
     int getSymbolValue(const string& name, int lineNum) {
+        if (name == "@F" || name == "@B") {
+            auto isAfter = [](const string& f1, int l1, const string& f2, int l2) {
+                return (f1 > f2) || (f1 == f2 && l1 > l2);
+            };
+            auto isBefore = [](const string& f1, int l1, const string& f2, int l2) {
+                return (f1 < f2) || (f1 == f2 && l1 < l2);
+            };
+            if (name == "@F") {
+                for (const auto& e : atF_list_) {
+                    if (isAfter(e.file, e.line, currentSourceFile_, lineNum))
+                        return globalAddressFor(e.section, e.offset);
+                }
+                if (pass == 1) return 0;
+                throwAt(lineNum, "Undefined @F");
+                return 0;
+            }
+            int addr = 0;
+            bool found = false;
+            for (const auto& e : atF_list_) {
+                if (isBefore(e.file, e.line, currentSourceFile_, lineNum)) {
+                    addr = globalAddressFor(e.section, e.offset);
+                    found = true;
+                }
+            }
+            if (!found && pass == 2) throwAt(lineNum, "Undefined @B");
+            return pass == 1 ? 0 : addr;
+        }
         auto it = symbolTable.find(name);
         if (it != symbolTable.end()) {
             Label& lb = it->second;
@@ -1314,8 +1517,229 @@ private:
             if (pos < tokens.size()) { string sym = tokens[pos++]; if (pos < tokens.size() && tokens[pos] == ")") pos++; return isSymbolDefined(sym) ? 1 : 0; }
             return 0;
         }
+        if (toUpper(t) == "SIZEOF" && pos + 1 < tokens.size() && tokens[pos+1] == "(") {
+            pos += 2;
+            if (pos >= tokens.size()) return 0;
+            string inner = tokens[pos++];
+            if (pos < tokens.size() && tokens[pos] == ")") pos++;
+            int sz = getStructSize(inner);
+            if (sz > 0) return sz;
+            string sec = toUpper(inner);
+            if (sectionSize_.count(sec)) return (int)sectionSize_[sec];
+            return 0;
+        }
+        size_t dot = t.find('.');
+        if (dot != string::npos && dot > 0 && dot < t.size() - 1) {
+            int off = getStructFieldOffset(t.substr(0, dot), t.substr(dot + 1));
+            if (off >= 0) { pos++; return off; }
+        }
         if (t == "(") { pos++; int v = parseExpr(tokens, pos, lineNum); if (pos < tokens.size() && tokens[pos] == ")") pos++; return v; }
         int v = getSymbolValue(t, lineNum); pos++; return v & 0xFFFF;
+    }
+
+    static string trimToken(const string& s) {
+        size_t a = s.find_first_not_of(" \t\r\n");
+        if (a == string::npos) return "";
+        size_t b = s.find_last_not_of(" \t\r\n");
+        return s.substr(a, b - a + 1);
+    }
+
+    static string innerParenToken(const string& op) {
+        string p = trimToken(op);
+        if (p.size() >= 2 && p[0] == '(' && p.back() == ')')
+            return trimToken(p.substr(1, p.size() - 2));
+        return "";
+    }
+
+    bool tryExpandPseudo(const string& mnemonic, const vector<string>& operands,
+                         string& outMnemonic, vector<string>& outOperands) const {
+        string u = toUpper(mnemonic);
+        if (u != "LD" || operands.empty()) return false;
+
+        if (operands.size() >= 2 && toUpper(operands[0]) == "A") {
+            string rp = innerParenToken(operands[1]);
+            if (!rp.empty()) {
+                string ru = toUpper(rp);
+                if (ru == "BC" || ru == "B") { outMnemonic = "LDAX"; outOperands = {"B"}; return true; }
+                if (ru == "DE" || ru == "D") { outMnemonic = "LDAX"; outOperands = {"D"}; return true; }
+            }
+        }
+        if (operands.size() >= 2 && toUpper(operands[1]) == "A") {
+            string rp = innerParenToken(operands[0]);
+            if (!rp.empty()) {
+                string ru = toUpper(rp);
+                if (ru == "BC" || ru == "B") { outMnemonic = "STAX"; outOperands = {"B"}; return true; }
+                if (ru == "DE" || ru == "D") { outMnemonic = "STAX"; outOperands = {"D"}; return true; }
+            }
+        }
+        if (operands.size() >= 4 && toUpper(operands[0]) == "A" && operands[1] == "(" && operands[3] == ")") {
+            string rp = toUpper(operands[2]);
+            if (rp == "BC" || rp == "B") { outMnemonic = "LDAX"; outOperands = {"B"}; return true; }
+            if (rp == "DE" || rp == "D") { outMnemonic = "LDAX"; outOperands = {"D"}; return true; }
+        }
+        if (operands.size() >= 4 && operands[0] == "(" && operands[2] == ")" && toUpper(operands[3]) == "A") {
+            string rp = toUpper(operands[1]);
+            if (rp == "BC" || rp == "B") { outMnemonic = "STAX"; outOperands = {"B"}; return true; }
+            if (rp == "DE" || rp == "D") { outMnemonic = "STAX"; outOperands = {"D"}; return true; }
+        }
+        return false;
+    }
+
+    bool tryExpandZ80Block(const string& mnemonic, const vector<string>& operands,
+                           vector<string>& outLines, int lineNum) {
+        string u = toUpper(mnemonic);
+        if (u != "LDI" && u != "LDIR" && u != "LDDR" && u != "CPI" && u != "CPIR" && u != "CPD" && u != "CPDR"
+            && u != "INI" && u != "INIR" && u != "IND" && u != "INDR"
+            && u != "OUTI" && u != "OTIR" && u != "OUTD" && u != "OUTDR")
+            return false;
+        if (u == "CPI" && !operands.empty())
+            return false;
+        if (!operands.empty())
+            throwAt(lineNum, u + " takes no operands");
+        vector<string> lines;
+        if (u == "LDI") {
+            lines = { "MOV A,M", "STAX D", "INX H", "INX D", "DCX B" };
+        } else if (u == "CPI") {
+            lines = { "CMP M", "INX H", "DCX B" };
+        } else if (u == "CPD") {
+            lines = { "CMP M", "DCX H", "DCX B" };
+        } else if (u == "INI") {
+            ldirPseudoCounter_++;
+            string lbl = "INI_" + to_string(ldirPseudoCounter_);
+            lines = {
+                lbl + ": MOV A,C",
+                "STA " + lbl + "+5",
+                "IN 0",
+                "MOV M,A",
+                "INX H",
+                "DCX B",
+            };
+        } else if (u == "OUTI") {
+            ldirPseudoCounter_++;
+            string lbl = "OUTI_" + to_string(ldirPseudoCounter_);
+            lines = {
+                lbl + ": MOV A,C",
+                "STA " + lbl + "+6",
+                "MOV A,M",
+                "OUT 0",
+                "INX H",
+                "DCX B",
+            };
+        } else if (u == "IND") {
+            ldirPseudoCounter_++;
+            string lbl = "IND_" + to_string(ldirPseudoCounter_);
+            lines = {
+                lbl + ": MOV A,C",
+                "STA " + lbl + "+5",
+                "IN 0",
+                "MOV M,A",
+                "DCX H",
+                "DCX B",
+            };
+        } else if (u == "OUTD") {
+            ldirPseudoCounter_++;
+            string lbl = "OUTD_" + to_string(ldirPseudoCounter_);
+            lines = {
+                lbl + ": MOV A,C",
+                "STA " + lbl + "+6",
+                "MOV A,M",
+                "OUT 0",
+                "DCX H",
+                "DCX B",
+            };
+        } else {
+            ldirPseudoCounter_++;
+            string lbl = u + "_" + to_string(ldirPseudoCounter_);
+            if (u == "LDIR") {
+                lines = {
+                    lbl + ": MOV A,M",
+                    "STAX D",
+                    "INX H",
+                    "INX D",
+                    "DCX B",
+                    "JNZ " + lbl,
+                };
+            } else if (u == "LDDR") {
+                lines = {
+                    lbl + ": MOV A,M",
+                    "STAX D",
+                    "DCX H",
+                    "DCX D",
+                    "DCX B",
+                    "JNZ " + lbl,
+                };
+            } else if (u == "CPIR") {
+                string hit = lbl + "_hit";
+                string done = lbl + "_done";
+                lines = {
+                    lbl + ": CMP M",
+                    "JZ " + hit,
+                    "INX H",
+                    "DCX B",
+                    "JNZ " + lbl,
+                    "JMP " + done,
+                    hit + ": INX H",
+                    "DCX B",
+                    done + ":",
+                };
+            } else if (u == "CPDR") {
+                string hit = lbl + "_hit";
+                string done = lbl + "_done";
+                lines = {
+                    lbl + ": CMP M",
+                    "JZ " + hit,
+                    "DCX H",
+                    "DCX B",
+                    "JNZ " + lbl,
+                    "JMP " + done,
+                    hit + ": DCX H",
+                    "DCX B",
+                    done + ":",
+                };
+            } else if (u == "INIR") {
+                lines = {
+                    lbl + ": MOV A,C",
+                    "STA " + lbl + "+5",
+                    "IN 0",
+                    "MOV M,A",
+                    "INX H",
+                    "DCX B",
+                    "JNZ " + lbl,
+                };
+            } else if (u == "OTIR") {
+                lines = {
+                    lbl + ": MOV A,C",
+                    "STA " + lbl + "+6",
+                    "MOV A,M",
+                    "OUT 0",
+                    "INX H",
+                    "DCX B",
+                    "JNZ " + lbl,
+                };
+            } else if (u == "INDR") {
+                lines = {
+                    lbl + ": MOV A,C",
+                    "STA " + lbl + "+5",
+                    "IN 0",
+                    "MOV M,A",
+                    "DCX H",
+                    "DCX B",
+                    "JNZ " + lbl,
+                };
+            } else if (u == "OUTDR") {
+                lines = {
+                    lbl + ": MOV A,C",
+                    "STA " + lbl + "+6",
+                    "MOV A,M",
+                    "OUT 0",
+                    "DCX H",
+                    "DCX B",
+                    "JNZ " + lbl,
+                };
+            }
+        }
+        outLines = lines;
+        return true;
     }
 
     // Генерация кода для инструкции
@@ -2132,6 +2556,17 @@ private:
             }
             throwAt(lineNum, "user error: " + (msg.empty() ? "error" : msg));
         }
+        else if (upperDir == "EXITM") {
+            return true;
+        }
+        else if (upperDir == "PROC") {
+            procEndpBalance_++;
+            return true;
+        }
+        else if (upperDir == "ENDP") {
+            procEndpBalance_--;
+            return true;
+        }
         else if (upperDir == ".WARN" || upperDir == "WARN") {
             string msg;
             for (size_t i = 1; i < tokens.size(); i++) {
@@ -2167,7 +2602,9 @@ private:
             if (pass == 1 && labelFromColon.empty() == false) {
                 // Для "LABEL: EQU expr" не добавляем в symbolTable — это константа
                 bool isEqu = (idx < tokens.size() && toUpper(tokens[idx]) == "EQU");
-                if (!isEqu) {
+                if (labelFromColon == "@F" || labelFromColon == "@B") {
+                    atF_list_.push_back({currentSourceFile_, lineNum, currentSection_, currentAddress});
+                } else if (!isEqu) {
                     if (pass == 1 && symbolTable.find(labelFromColon) != symbolTable.end())
                         throwAt(lineNum, "Duplicate label: " + labelFromColon);
                     unsigned int addr = (pass == 2 && sectionStart_.count(currentSection_))
@@ -2179,6 +2616,9 @@ private:
         }
 
         string first = toUpper(tokens[idx]);
+
+        if (idx + 1 < tokens.size() && (toUpper(tokens[idx + 1]) == "PROC" || toUpper(tokens[idx + 1]) == "ENDP"))
+            return;
 
         // Строка вида "имя EQU выражение" или "LABEL: EQU выражение"
         if (first == "EQU") {
@@ -2194,6 +2634,38 @@ private:
             return;
         }
 
+        string structInstLabel;
+        string structInstType;
+        if (!labelFromColon.empty() && idx < tokens.size() && toUpper(tokens[idx]) == "STRUCT" && idx + 1 < tokens.size()) {
+            structInstLabel = labelFromColon;
+            structInstType = tokens[idx + 1];
+        } else if (tokens.size() >= 3 && toUpper(tokens[1]) == "STRUCT") {
+            structInstLabel = tokens[0];
+            structInstType = tokens[2];
+        }
+        if (!structInstType.empty()) {
+            int sz = getStructSize(structInstType);
+            if (sz <= 0) throwAt(lineNum, "Unknown structure: " + structInstType);
+            if (pass == 1) {
+                if (symbolTable.find(structInstLabel) != symbolTable.end())
+                    throwAt(lineNum, "Duplicate label: " + structInstLabel);
+                symbolTable[structInstLabel] = {structInstLabel, 0u, currentSection_, currentAddress, true, {}, lineNum};
+            }
+            if (pass == 2) {
+                vector<unsigned char> z((size_t)sz, 0);
+                sectionSegments_[currentSection_].push_back({currentAddress, z});
+                if (generateListing && listOn_) {
+                    stringstream listingLine;
+                    listingLine << hex << uppercase << setw(4) << setfill('0') << currentAddress
+                                << ": (STRUCT " << structInstType << " " << dec << sz << " bytes) ; " << line;
+                    listing.push_back({listingLine.str(), lineNum});
+                }
+            }
+            currentAddress += (unsigned int)sz;
+            sectionAddress_[currentSection_] = currentAddress;
+            return;
+        }
+
         // Проверка на директиву
         if (first == "ORG" || first == "DB" || first == "DW" || first == "DS" ||
             first == "DEFB" || first == "DEFW" || first == "DEFS" || first == "END" ||
@@ -2202,19 +2674,34 @@ private:
             first == "ALIGN" ||
             first == ".LIST" || first == "LIST" || first == ".NOLIST" || first == "NOLIST" ||
             first == ".TITLE" || first == "TITLE" || first == ".PAGE" || first == "PAGE" ||
-            first == ".ERROR" || first == "ERROR" || first == ".WARN" || first == "WARN") {
+            first == ".ERROR" || first == "ERROR" || first == ".WARN" || first == "WARN" ||
+            first == "EXITM" || first == "PROC" || first == "ENDP") {
             vector<string> operands(tokens.begin() + idx + 1, tokens.end());
             if (!processDirective(first, operands, lineNum))
                 return; // END
         } else {
             // Инструкция
             string mnemonic = tokens[idx];
-            string canonical = resolveMnemonicSynonym(toUpper(mnemonic));
-            if (!canonical.empty()) mnemonic = canonical; else mnemonic = toUpper(mnemonic);
             vector<string> operands(tokens.begin() + idx + 1, tokens.end());
-            // Удаляем запятые из операндов (они не нужны)
             operands.erase(remove_if(operands.begin(), operands.end(),
                 [](const string& s){ return s == ","; }), operands.end());
+
+            vector<string> z80Lines;
+            if (tryExpandZ80Block(toUpper(mnemonic), operands, z80Lines, lineNum)) {
+                for (const string& pline : z80Lines)
+                    processLine(pline, lineNum);
+                return;
+            }
+
+            string pseudoMn;
+            vector<string> pseudoOps;
+            if (tryExpandPseudo(mnemonic, operands, pseudoMn, pseudoOps)) {
+                mnemonic = pseudoMn;
+                operands = pseudoOps;
+            } else {
+                string canonical = resolveMnemonicSynonym(toUpper(mnemonic));
+                if (!canonical.empty()) mnemonic = canonical; else mnemonic = toUpper(mnemonic);
+            }
 
             vector<unsigned char> code;
             try {
@@ -2241,7 +2728,7 @@ private:
     }
 
 public:
-    Assembler() : macroInvocationCounter_(0), currentAddress(0), orgAddress(0), pass(1), generateListing(false), verbose(false), listOn_(true), listingTitle_(""), outputFormat_("bin"), warnLevel_(0), werror_(false), cpuMode_("8085") {
+    Assembler() : macroInvocationCounter_(0), currentAddress(0), orgAddress(0), pass(1), generateListing(false), verbose(false), listOn_(true), listingTitle_(""), outputFormat_("bin"), warnLevel_(0), werror_(false), cpuMode_("8085"), procEndpBalance_(0), ldirPseudoCounter_(0) {
         initInstructionSet();
     }
 
@@ -2267,6 +2754,15 @@ public:
         symbolTable.clear();
         equTable.clear();
         asmMacros_.clear();
+        structDefs_.clear();
+        atF_list_.clear();
+        procEndpBalance_ = 0;
+        ldirPseudoCounter_ = 0;
+        if (!collectStructDefs(tempFile)) {
+            cerr << "Error: Cannot read temporary file for STRUCT definitions" << endl;
+            remove(tempFile.c_str());
+            return false;
+        }
         macroInvocationCounter_ = 0;
         codeSegments.clear();
         listing.clear();
@@ -2299,6 +2795,7 @@ public:
         const int MAX_REPT_DEPTH = 4;
         vector<pair<bool, bool>> asmIfStack;
         bool asmSkipping = false;
+        bool structSkipping = false;
 
         string line;
         int lineNum = 0;
@@ -2438,6 +2935,15 @@ public:
                 }
                 if (asmSkipping) continue;
 
+                if (first == "STRUCT" && idx + 1 < tokens.size()) {
+                    structSkipping = true;
+                    continue;
+                }
+                if (structSkipping) {
+                    if (isEndsLine(line)) structSkipping = false;
+                    continue;
+                }
+
                 if (first == "MACRO") {
                     string name;
                     vector<string> params;
@@ -2482,6 +2988,15 @@ public:
                     continue;
                 }
 
+                if (first == "IRP") {
+                    expandIrp(tokens, idx, inFile, line, lineNum, lineQueue, nextSourceLine);
+                    continue;
+                }
+                if (first == "IRPC") {
+                    expandIrpc(tokens, idx, inFile, line, lineNum, lineQueue, nextSourceLine);
+                    continue;
+                }
+
                 processLine(line, nextSourceLine);
                 nextSourceLine++;
             }
@@ -2506,6 +3021,7 @@ public:
         currentAddress = 0;
         orgAddress = 0;
         macroInvocationCounter_ = 0;
+        ldirPseudoCounter_ = 0;
         codeSegments.clear();
         listing.clear();
         currentSection_ = "CODE";
@@ -2533,6 +3049,7 @@ public:
         reptBody.clear();
         asmIfStack.clear();
         asmSkipping = false;
+        bool structSkipping2 = false;
         try {
             while (true) {
                 if (!lineQueue2.empty()) {
@@ -2660,6 +3177,14 @@ public:
                     continue;
                 }
                 if (asmSkipping) continue;
+                if (first == "STRUCT" && idx + 1 < tokens.size()) {
+                    structSkipping2 = true;
+                    continue;
+                }
+                if (structSkipping2) {
+                    if (isEndsLine(line)) structSkipping2 = false;
+                    continue;
+                }
                 if (first == "MACRO") {
                     string name;
                     vector<string> params;
@@ -2698,6 +3223,14 @@ public:
                     reptCollecting = true;
                     reptNesting = 1;
                     reptBody.clear();
+                    continue;
+                }
+                if (first == "IRP") {
+                    expandIrp(tokens, idx, inFile, line, lineNum, lineQueue2, nextSourceLine);
+                    continue;
+                }
+                if (first == "IRPC") {
+                    expandIrpc(tokens, idx, inFile, line, lineNum, lineQueue2, nextSourceLine);
                     continue;
                 }
                 processLine(line, nextSourceLine);
@@ -2754,6 +3287,8 @@ public:
         }
 
         if (warnLevel_ >= 1) {
+            if (procEndpBalance_ != 0)
+                warn(0, "PROC/ENDP mismatch: " + to_string(procEndpBalance_) + " unclosed PROC(s)");
             for (const auto& p : symbolTable) {
                 const string& name = p.first;
                 const Label& lb = p.second;
@@ -2775,7 +3310,7 @@ public:
             };
             outFile.put((char)0x80);
             outFile.put((char)0x00);
-            outFile.put((char)1);  // version
+            outFile.put((char)2);  // version 2: per-section loadAddr
             unsigned int numSections = (unsigned int)sectionOrder_.size();
             writeLe16(numSections);
             for (const string& name : sectionOrder_) {
@@ -2785,6 +3320,8 @@ public:
                 if (nameCopy.size() > 255) nameCopy.resize(255);
                 outFile.put((char)nameCopy.size());
                 outFile.write(nameCopy.data(), nameCopy.size());
+                unsigned int loadAddr = sectionStart_.count(name) ? sectionStart_[name] : 0u;
+                writeLe16(loadAddr);
                 writeLe16(sz);
                 outFile.write(reinterpret_cast<const char*>(data.data()), sz);
             }
@@ -3003,9 +3540,10 @@ int main(int argc, char* argv[]) {
         } else if (arg == "-h") {
             cout << "i8080/8085 Assembler with Macros" << endl;
             cout << "Supports all i8080/8085 instructions and preprocessor directives." << endl;
-            cout << "Directives: ORG, DB/DEFB, DW/DEFW, DS/DEFS, EQU, END, PUBLIC/GLOBAL, EXTRN/EXTERN, SECTION/SEGMENT/.CODE/.DATA/.BSS, ALIGN, MACRO/ENDM, LOCAL, REPT/ENDR, IF/ELSE/ENDIF, .LIST, .NOLIST, .TITLE, .PAGE, .ERROR, .WARN" << endl;
+            cout << "Directives: ORG, DB/DEFB, DW/DEFW, DS/DEFS, EQU, END, PUBLIC/GLOBAL, EXTRN/EXTERN, SECTION/SEGMENT/.CODE/.DATA/.BSS, ALIGN, MACRO/ENDM/EXITM, LOCAL, REPT/ENDR, IRP/IRPC, STRUCT/ENDS, IF/ELSE/ENDIF, PROC/ENDP, .LIST, .NOLIST, .TITLE, .PAGE, .ERROR, .WARN" << endl;
+            cout << "Pseudo: LD A,(BC)=LDAX B, ...; Z80 block LDI/LDIR/CPI/INI/OUT (16 pseudos)" << endl;
             cout << "Mnemonic synonyms: J→JMP, C→CALL, R→RET" << endl;
-            cout << "Preprocessor: #define, #undef, #include, #ifdef, #ifndef, #if, #else, #elif, #endif" << endl;
+            cout << "Preprocessor: #define, #undef, #include, #pragma once, #ifdef, #ifndef, #if, #else, #elif, #endif" << endl;
             cout << "Options:" << endl;
             cout << "  -l <file>    Generate listing file" << endl;
             cout << "  -m <file>    Generate MAP file (symbols and addresses)" << endl;

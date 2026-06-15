@@ -51,6 +51,7 @@ asm580 prog.asm prog.bin -l listing.txt -m symbols.map -W
 
 | Файл | Описание |
 |------|----------|
+| [../reference/README.md](../reference/README.md) | **Эталон проекта:** норматив SPEC, матрица соответствия, тесты, пробелы |
 | [QUICKSTART.md](QUICKSTART.md) | Быстрый старт: первый пример, основные команды, типичные сценарии. |
 | [DOCUMENTATION.md](DOCUMENTATION.md) | Подробное описание: синтаксис, директивы, препроцессор, макросы, секции, форматы вывода, опции. |
 | [OBJ_FORMAT.md](OBJ_FORMAT.md) | Формат объектного файла `.obj`. |

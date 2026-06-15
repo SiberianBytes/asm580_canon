@@ -1,0 +1,3 @@
+; link580-style section map for test_disasm_map.out.bin (ORG=0, 9 bytes)
+CODE 0000 0005
+DATA 0005 0004
